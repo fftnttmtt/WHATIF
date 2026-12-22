@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+whatif_local_data/
+*.sqlite3-shm
+*.sqlite3-wal
