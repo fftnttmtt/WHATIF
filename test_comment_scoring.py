@@ -21,7 +21,11 @@ class CommentScoringTest(unittest.TestCase):
         self.calls.append(payload["idea"])
         self.assertIn("每条评论都必须给出进球概率",payload["scene"])
         self.assertNotIn("insufficient",payload["scene"])
-        self.assertTrue(payload["frame"].startswith("data:image/jpeg;base64,"))
+        if "prediction_point" in payload:
+            self.assertNotIn("frame",payload)
+            self.assertEqual(payload["prediction_point"]["scene_level"],"detailed")
+        else:
+            self.assertTrue(payload["frame"].startswith("data:image/jpeg;base64,"))
         self.assertEqual(len(payload["board"]), 10)
         assessment = dict(status="assessable", reason="篮下空位", release_chance="high",
                           shot_zone="rim", contest="open", balance="set")
@@ -45,6 +49,19 @@ class CommentScoringTest(unittest.TestCase):
             self.assertTrue(self.scorer.step(self.settings))
         self.assertFalse(self.scorer.step(self.settings))
         self.assertEqual(len(self.calls), 2)
+
+    def test_only_first_point_is_detailed(self):
+        self.assertEqual(set(self.scorer.points),{"champ"})
+        calls=[]
+        def infer(payload):
+            calls.append(payload)
+            return self.infer(payload)
+        self.scorer.infer=infer
+        for name in ("champ","kuz"):
+            self.scorer.evaluate("match-401910066:"+name,{"text":"传球"},self.settings)
+        self.assertEqual(calls[0]["prediction_point"],self.scorer.points["champ"])
+        self.assertNotIn("prediction_point",calls[1])
+        self.assertIn("frame",calls[1])
 
     def test_post_and_persistence(self):
         self.backfill()

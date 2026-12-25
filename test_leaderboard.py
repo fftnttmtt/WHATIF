@@ -22,12 +22,44 @@ class LeaderboardTest(unittest.TestCase):
         self.a, self.b = [self.call("register", dict(name=name, password="test"), "")["token"]
                           for name in ("甲队", "乙队")]
         self.clip = "match-401910066:full"
-        self.call("comment", dict(id="post", clip=self.clip, text="上篮", plan=play("high")), self.a)
+        self.scorer = CommentScorer(self.store, next(Path(__file__).parent.glob("NBA-What-If*.html")))
+        self.post("post", self.a, "high")
+
+    def post(self, cid, author, release, clip=None):
+        self.call("comment", dict(id=cid, clip=clip or self.clip, text="上篮"), author)
+        self.scorer.infer = lambda data: dict(prediction="上篮", timeline=[],
+                                              scoring_assessment=play(release)["scoring_assessment"])
+        settings = dict(configured=True, revision="test", vision=False, model="text")
+        while self.scorer.step(settings):
+            pass
+
+    def test_direct_entry_average_and_scope(self):
+        result = self.call("leaderboard", dict(scope="all"), self.a)
+        self.assertEqual(result["totalComments"], 1)
+        self.assertEqual(result["me"]["index"], 67)
+        self.assertIsNone(result["me"]["winRate"])
+        self.post("other", self.a, "impossible", "match-401910066:champ")
+        self.call("comment", dict(id="pending", clip=self.clip, text="待评"), self.b)
+        self.call("comment", dict(id="attached", clip=self.clip, text="附加", plan=play("high")), self.b)
+        result = self.call("leaderboard", dict(scope="all"), self.a)
+        self.assertEqual(result["me"]["index"], 33.5)
+        self.assertEqual(result["totalFans"], 1)
+        self.assertEqual(self.call("leaderboard", dict(scope="clip", clip=self.clip), self.a)["me"]["index"], 67)
+
+    def test_duel_alone_cannot_rank_or_change_average(self):
+        self.reply("win", self.b, play("high"), play("low"))
+        result = self.call("leaderboard", dict(scope="all"), self.b)
+        self.assertIsNone(result["me"])
+        self.assertEqual(result["rows"][0]["index"], 67)
+        self.assertEqual(result["rows"][0]["losses"], 1)
+        self.post("b", self.b, "high")
+        self.assertEqual([r["rank"] for r in self.call("leaderboard", dict(scope="all"), "")["rows"]], [1,1])
 
     def reply(self, key, token, mine, theirs):
         self.call("reply", dict(id=key, parent="post", duel=dict(mine=mine, theirs=theirs)), token)
 
     def test_scope_deduplication_zero_and_personal_record(self):
+        self.post("b", self.b, "impossible")
         self.reply("self", self.a, play("high"), play("low"))
         self.reply("missing", self.b, dict(kind="custom", route="待评"), play("high"))
         self.reply("valid", self.b, play("impossible"), play("high"))
@@ -41,6 +73,7 @@ class LeaderboardTest(unittest.TestCase):
         self.assertEqual(other["rows"], [])
 
     def test_draw_and_persistence(self):
+        self.post("b", self.b, "high")
         self.reply("tie", self.b, play("high"), play("high"))
         reopened = SocialStore(self.store.folder)
         ranking = reopened.dispatch("leaderboard", dict(scope="all"), "")

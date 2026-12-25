@@ -101,9 +101,17 @@ def checked_assessment(value):
         assessment[name] = grade
     return assessment
 
-def expand_actions(timeline):
+def expand_actions(timeline, *, reorder=False):
     if not isinstance(timeline,list) or not 1<=len(timeline)<=48:
         raise ValueError()
+    if reorder:
+        def start_time(action):
+            if isinstance(action,list) and len(action)==5:
+                return action[2]
+            if isinstance(action,dict):
+                return action.get("start")
+        if all(type(start_time(a)) in (float,int) for a in timeline):
+            timeline = sorted(timeline,key=start_time)
     actions = []
     moves,holder,busy = {}, "A1", 0
     for action in timeline:
@@ -141,7 +149,8 @@ def expand_actions(timeline):
 
 class Preview:
     """Read only the expected JSON prefix. The complete document is checked separately."""
-    def __init__(self, emit, video):
+    def __init__(self, emit, video, reorder=False):
+        self.reorder = reorder
         self.emit = emit
         self.prefix = re.compile(r'^\s*(?:\x60{3}(?:json)?\s*)?\{\s*"' +
                                  ('video_prompt' if video else 'prediction') + r'"\s*:\s*(")')
@@ -192,7 +201,7 @@ class Preview:
             return
         try:
             actions,_ = json.JSONDecoder().raw_decode(tail,timeline.start(1))
-            actions = expand_actions(actions)
+            actions = expand_actions(actions,reorder=self.reorder)
         except ValueError:
             return
         self.done = True
@@ -252,7 +261,19 @@ def read_stream(reply, preview, started, metrics):
     return {"choices":[{"message":{"content":content}}],"usage":usage}
 
 
-def predict(data, emit=None, *, text_only=False):
+class ModelResultError(ValueError):
+    """Safe, user-visible response validation error."""
+
+
+def detailed_scene(point):
+    """Published analysis belongs to a decision point, independently of viewer notes."""
+    if not isinstance(point,dict) or point.get("scene_level")!="detailed":
+        return ""
+    description = point.get("scene_description")
+    return description.strip() if isinstance(description,str) else ""
+
+
+def predict(data, emit=None, *, text_only=False, comment=False):
     idea = field(data, "idea", 480)
     with lock:
         current = config.copy()
@@ -261,9 +282,11 @@ def predict(data, emit=None, *, text_only=False):
     if (data.get("model",current["model"])!=current["model"] or
             data.get("revision",current["revision"])!=current["revision"]):
         raise ValueError("模型设置已更改，请重新提交。")
-    vision = uses_frame(current["model"]) and not text_only
+    detail = detailed_scene(data.get("prediction_point")) if not data.get("task") else ""
+    fast = bool(detail)
+    vision = uses_frame(current["model"]) and not text_only and (not fast or "frame" in data)
     scene = data.get("scene","")
-    if not isinstance(scene,str) or len(scene)>2400 or (not scene.strip() and not vision):
+    if not isinstance(scene,str) or len(scene)>2400 or (not scene.strip() and not vision and not fast):
         raise ValueError("请检查定格局面描述。")
     board = data.get("board")
     ids = {side+str(i) for side in ("A","D") for i in range(1,6)}
@@ -273,6 +296,11 @@ def predict(data, emit=None, *, text_only=False):
     ):
         raise ValueError("缺少完整的定格站位，请用配套新版网页推演。")
     context = {"半场示意起始坐标":board,"制作方局面描述":scene.strip(),"球迷设想":idea}
+    if fast:
+        context.pop("制作方局面描述")
+        context["预测点精析"] = detail
+        if scene.strip():
+            context["补充局面"] = scene.strip()
     video = data.get("task") == "video_prompt"
     if video:
         timeline = data.get("timeline")
@@ -290,11 +318,17 @@ def predict(data, emit=None, *, text_only=False):
     elif "frame" in data:
         raise ValueError("当前模型使用文字推演，请刷新模型设置。")
     payload = {"model":current["model"],"messages":[{"role":"system","content":instruction},{"role":"user","content":content}]}
+    # Scene selection is provider independent. Only send DeepSeek's flag to its API.
+    if urlsplit(current["base"]).hostname=="api.deepseek.com" and not video:
+        payload["thinking"] = {"type":"disabled" if fast else "enabled"}
+        if fast:
+            payload["response_format"] = {"type":"json_object"}
     url = checked_base(current["base"])
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     started = time.perf_counter()
-    metrics = {"task":"video_prompt" if video else "predict"}
+    metrics = {"task":"video_prompt" if video else "predict",
+               "scene_level":"detailed" if fast else "basic","image":vision}
     if emit:
         payload["stream"] = True
     try:
@@ -321,7 +355,7 @@ def predict(data, emit=None, *, text_only=False):
             metrics["headers_ms"] = round((time.perf_counter()-started)*1000)
             mime = getattr(reply,"headers",{}).get("Content-Type","").lower()
             if emit and "text/event-stream" in mime:
-                body = read_stream(reply,Preview(emit,video),started,metrics)
+                body = read_stream(reply,Preview(emit,video,fast),started,metrics)
             else:
                 body = json.loads(reply.read(2_000_000))
         metrics["model_ms"] = round((time.perf_counter()-started)*1000)
@@ -339,15 +373,28 @@ def predict(data, emit=None, *, text_only=False):
         result = json.loads(content)
         if video:
             return dict(video_prompt=field(result,"video_prompt",16000))
-        actions = expand_actions(result["timeline"])
+        try:
+            assessment = checked_assessment(result.get("scoring_assessment"))
+        except (ValueError, TypeError, AttributeError):
+            raise ModelResultError("模型返回的进球评估缺失或档位无效。") from None
+        try:
+            actions = expand_actions(result.get("timeline"),reorder=fast)
+        except (ValueError, TypeError, KeyError):
+            if not comment:
+                raise ModelResultError("模型返回的动作时间轴无效，请重新推演。") from None
+            # A valid grade remains usable even when the animation is invalid.
+            actions = None
+            print("Comment scoring: invalid timeline omitted.", flush=True)
         prompt = result.get("video_prompt")
         return dict(prediction=field(result,"prediction",16000),video_prompt=prompt if isinstance(prompt,str) and len(prompt)<=16000 else "",
-                    timeline=actions,scoring_assessment=checked_assessment(result.get("scoring_assessment")))
+                    timeline=actions,scoring_assessment=assessment)
     except HTTPError as error:
         hints = {401:"API Key 无效或已失效",403:"该密钥无权使用此模型",404:"请核对 Base URL 与模型 ID",429:"请求受限，请检查额度或稍后重试"}
         raise ValueError("模型接口返回 HTTP %d。%s。" % (error.code,hints.get(error.code,"请检查服务商接口和模型设置"))) from None
     except (TimeoutError,socket.timeout,URLError,OSError,HTTPException):
         raise ValueError("连接模型服务超时或失败，请检查网络和 Base URL 后重试。") from None
+    except ModelResultError:
+        raise
     except (TypeError, KeyError, IndexError, AttributeError, ValueError):
         raise ValueError("续拍提示词生成失败，请重试。" if video else "模型未返回完整的预测、动作时间轴和进球评估，请重新推演。") from None
     finally:
@@ -428,11 +475,8 @@ SCORING_WEIGHTS = {
     "balance":{"set":1,"moving_balanced":.88,"off_balance":.70},
 }
 LEADERBOARD_RULES = (
-    "懂球指数为已发表有效对辩中方案娱乐评估百分比的平均值。"
-    "只统计两位不同已注册球迷且双方都有完整评估的对辩，同一球迷对同一评论仅首次有效结果计榜。"
-    "按懂球指数、胜场、有效对辩数排序，同分时保持固定顺序。"
-    "胜率为胜场除以有效对辩数，平局也计入场次。"
-    "评估档位由推演方案提供，百分比由统一规则换算，仅供娱乐，不代表真实命中率或专业水平。"
+    "懂球指数为注册球迷已完成 AI 评分的评论均分。示例、匿名、未评分和参考估算不计入。"
+    "对辩战绩单独统计，不影响排名。同一挑战者对同一评论仅计首次有效对辩。"
 )
 
 
@@ -618,15 +662,31 @@ class SocialStore:
         if scope not in ("clip","all"):
             raise ValueError("请选择本回合或全部回合排行榜。")
         clip=self.clip(db,data.get("clip"))["id"] if scope=="clip" else None
-        query=("SELECT r.*,c.author AS opponent,c.clip,u.name AS challenger_name,"
-               "v.name AS opponent_name FROM replies r JOIN comments c ON c.id=r.parent "
-               "JOIN users u ON u.id=r.author JOIN users v ON v.id=c.author ")
-        params=()
-        if clip:
-            query+="WHERE c.clip=? "
-            params=(clip,)
-        query+="ORDER BY r.created,r.rowid"
-        fans={};seen=set();total=0
+        where = " WHERE c.clip=?" if clip else ""
+        params = (clip,) if clip else ()
+        fans = {}
+        comments = ("SELECT c.author,c.payload,u.name FROM comments c "
+                    "JOIN users u ON u.id=c.author" + where)
+        for row in db.execute(comments,params):
+            try:
+                item = json.loads(row["payload"])
+                if item.get("evaluation",{}).get("state") != "scored":
+                    continue
+                grade = plan_score(item.get("plan"))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if grade is None:
+                continue
+            uid = row["author"]
+            entry = fans.setdefault(uid,dict(userId=uid,name=row["name"],comments=0,sum=0,
+                                             duels=0,wins=0,draws=0,losses=0))
+            entry["comments"] += 1
+            entry["sum"] += grade["total"]
+
+        query = ("SELECT r.*,c.author AS opponent FROM replies r JOIN comments c ON c.id=r.parent "
+                 "JOIN users u ON u.id=r.author JOIN users v ON v.id=c.author" + where +
+                 " ORDER BY r.created,r.rowid")
+        seen=set();total=0
         for row in db.execute(query,params):
             if row["author"]==row["opponent"]:
                 continue
@@ -644,25 +704,25 @@ class SocialStore:
             if mine is None or theirs is None:
                 continue
             seen.add(key);total+=1
-            for uid,name,score,other in (
-                (row["author"],row["challenger_name"],mine["total"],theirs["total"]),
-                (row["opponent"],row["opponent_name"],theirs["total"],mine["total"]),
+            for uid,score,other in (
+                (row["author"],mine["total"],theirs["total"]),
+                (row["opponent"],theirs["total"],mine["total"]),
             ):
-                entry=fans.setdefault(uid,{"userId":uid,"name":name,"duels":0,
-                                            "wins":0,"draws":0,"losses":0,"sum":0})
-                entry["duels"]+=1;entry["sum"]+=score
+                if uid not in fans:
+                    continue
+                entry=fans[uid]
+                entry["duels"]+=1
                 entry["wins" if score>other else "draws" if score==other else "losses"]+=1
         rows=list(fans.values())
         for row in rows:
-            row["index"]=math.floor(row["sum"]/row["duels"]*10+.5)/10
-            row["winRate"]=math.floor(row["wins"]/row["duels"]*1000+.5)/10
-            del row["sum"]
-        rows.sort(key=lambda row:(-row["index"],-row["wins"],-row["duels"],row["userId"]))
-        for rank,row in enumerate(rows,1):
-            row["rank"]=rank
+            row["index"]=math.floor(row.pop("sum")/row["comments"]*10+.5)/10
+            row["winRate"]=math.floor(row["wins"]/row["duels"]*1000+.5)/10 if row["duels"] else None
+        rows.sort(key=lambda row:(-row["index"],row["userId"]))
+        for pos,row in enumerate(rows):
+            row["rank"]=rows[pos-1]["rank"] if pos and row["index"]==rows[pos-1]["index"] else pos+1
         me=next((row for row in rows if user and row["userId"]==user["id"]),None)
         return {"scope":scope,"clip":clip,"rows":rows,"totalFans":len(rows),
-                "totalDuels":total,"me":me,"rules":LEADERBOARD_RULES}
+                "totalComments":sum(r["comments"] for r in rows),"totalDuels":total,"me":me,"rules":LEADERBOARD_RULES}
 
     def dispatch(self,action,data,token):
         with self.connection() as db:
@@ -841,6 +901,9 @@ class CommentScorer:
             return json.JSONDecoder().raw_decode(html.rsplit('<script type="application/json" id="'+name+'">',1)[1].lstrip())[0]
         formations = embedded("courtData")
         reels = json.JSONDecoder().raw_decode(html.rsplit('<script id="reels" type="application/json">',1)[1].lstrip())[0]
+        self.points = {k:v["prediction_point"] for k,v in reels.items()
+                       if detailed_scene(v.get("prediction_point"))
+                       and v["prediction_point"].get("time")==v["cut"]}
         self.frames = {k:v.get("decisionFrame",{}).get("frame") for k,v in reels.items()}
         self.scenes = {k:v["scene"] for k,v in reels.items()}
         self.formations = formations
@@ -878,7 +941,8 @@ class CommentScorer:
             item.update(plan=plan,evaluation={"state":"scored"})
             return
         name = BUILTIN_CLIPS.get(clip,{}).get("builtin") or "local"
-        scene = self.scenes.get(name,"")
+        point = self.points.get(name)
+        scene = "" if point else self.scenes.get(name,"")
         frame = self.frames.get(name)
         if name == "local":
             with self.store.connection() as db:
@@ -891,11 +955,13 @@ class CommentScorer:
         payload = dict(idea=idea, board=board, revision=settings["revision"], model=settings["model"],
                        scene=(scene[:2200]+"\n每条评论都必须给出进球概率所需的四个明确档位，status 必须为 assessable。"
                               "即使只是闲聊或表情，也要按原局面估算，说明假设，保留球迷原意。"))
-        if settings["vision"] and frame:
+        if point:
+            payload["prediction_point"] = point
+        elif settings["vision"] and frame:
             payload["frame"] = checked_frame(frame)
         elif not scene:
             raise ValueError("缺少回合描述")
-        answer = self.infer(payload) if self.infer else predict(payload, text_only=not frame)
+        answer = self.infer(payload) if self.infer else predict(payload, text_only=not frame, comment=True)
         assessment = checked_assessment(answer["scoring_assessment"])
         score = comment_score(assessment,SCORING_WEIGHTS)
         # Keep the author's words separate from the generated commentary.
@@ -914,7 +980,8 @@ class CommentScorer:
         try:
             self.evaluate(clip,item,settings)
         except Exception as error:
-            item["evaluation"] = dict(state="failed",revision=settings["revision"])
+            reason = str(error) if type(error) in (ValueError, ModelResultError) else "评分处理失败。"
+            item["evaluation"] = dict(state="failed", revision=settings["revision"], reason=reason[:160])
             print("Comment scoring failed:",cid,type(error).__name__,flush=True)
         with self.store.connection() as db:
             db.execute("UPDATE comments SET payload=? WHERE id=? AND payload=?", (json_text(item),cid,claimed))
@@ -1058,7 +1125,7 @@ class App(BaseHTTPRequestHandler):
             return self.server.social.send_media(self,self.path[len("/media/"):])
         if self.path == "/api/settings":
             with lock:
-                info = {"auto_score":config["auto_score"],"revision":config["revision"],"base":config["base"],"model":config["model"],"configured":bool(config["key"]),"vision":uses_frame(config["model"])}
+                info = {"scene_levels":True,"auto_score":config["auto_score"],"revision":config["revision"],"base":config["base"],"model":config["model"],"configured":bool(config["key"]),"vision":uses_frame(config["model"])}
             return self.answer(200,info)
         self.answer(404,{})
 

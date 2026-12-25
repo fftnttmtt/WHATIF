@@ -35,12 +35,54 @@ class PredictionTest(unittest.TestCase):
         self.assertNotIn(self.data["idea"], log.getvalue())
         return result
 
+    def test_champ_profile(self):
+        with patch.dict(server.config,model="deepseek-flash",base="https://api.deepseek.com"):
+            self.data.update(model="deepseek-flash",prediction_point={"scene_level":"detailed","scene_description":"低位接球"},scene="")
+            self.answer["timeline"]=[["pass","A1",1,1.5,"A2"],["move","D4",0,.8,[175,40]]]
+            result=self.predict(self.answer)
+            payload=json.loads(self.open.call_args[0][0].data)
+            self.assertEqual(payload["thinking"],{"type":"disabled"})
+            self.assertIn("预测点精析",payload["messages"][1]["content"])
+            self.assertEqual(result["timeline"][0]["player"],"D4")
+            self.answer["timeline"][0][1]="A3"
+            with self.assertRaises(ValueError):
+                self.predict(self.answer)
+            self.data.pop("prediction_point")
+            with self.assertRaises(ValueError):
+                self.predict(self.answer)
+
+    def test_scene_mode_uses_published_level_not_notes_or_model(self):
+        point=dict(scene_level="detailed",scene_description="测试精析",time=7.1)
+        self.data.update(prediction_point=point,scene="用户补充")
+        self.predict(self.answer)
+        request=json.loads(self.open.call_args[0][0].data)
+        context=json.loads(request["messages"][1]["content"])
+        self.assertEqual(context["预测点精析"],"测试精析")
+        self.assertEqual(context["补充局面"],"用户补充")
+        self.assertNotIn("thinking",request)
+        with patch.dict(server.config,model="deepseek-flash",base="https://api.deepseek.com"):
+            self.data.update(model="deepseek-flash",frame="data:image/jpeg;base64,/9j/2Q==")
+            for level,description,mode in [("detailed","精析","disabled"),("basic","精析","enabled"),("detailed"," ","enabled")]:
+                point.update(scene_level=level,scene_description=description)
+                self.predict(self.answer)
+                request=json.loads(self.open.call_args[0][0].data)
+                self.assertEqual(request["thinking"]["type"],mode)
+                self.assertEqual(request["messages"][1]["content"][1]["type"],"image_url")
+
     def test_compact_and_legacy_formats(self):
         result = self.predict(self.answer)
         self.assertEqual(result["video_prompt"], "")
         self.assertEqual(result["timeline"], [dict(type="pass", player="A1", start=0, end=.5, to="A2")])
         result["video_prompt"] = "已有提示词"
         self.assertEqual(self.predict(result), result)
+
+    def test_only_comment_scoring_can_skip_invalid_animation(self):
+        answer = dict(self.answer, timeline=[["pass"]])
+        body = {"choices": [{"message": {"content": json.dumps(answer)}}]}
+        self.open.return_value = io.BytesIO(json.dumps(body).encode())
+        result = server.predict(self.data, comment=True)
+        self.assertIsNone(result["timeline"])
+        self.assertEqual(result["scoring_assessment"], self.answer["scoring_assessment"])
 
     def test_prompt_uses_existing_result(self):
         self.data.update(task="video_prompt", prediction="已有预测", timeline=self.answer["timeline"])
